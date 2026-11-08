@@ -79,6 +79,7 @@ BANDS = [(3.85e6, "lsb"), (7.2e6, "lsb"), (10.0e6, "am"), (14.2e6, "usb"),
 
 _a = np.exp(-1.0 / (IF * TAU))
 DEEMPH_B, DEEMPH_A = [1 - _a], [1.0, -_a]
+HANG = 5                              # squelch hang time, in blocks (0.5 s)
 WIN = np.hanning(1024)
 
 
@@ -127,7 +128,7 @@ def audio_cut(mode, bw):
 
 def make_state(mode, bw):
     st = dict(f1=Decim(firwin(65, 100e3, fs=FS), D1), bw=bw, last=0j, lvl=1e-3,
-              level=0.0, open=True, g=0.0)
+              level=0.0, open=True, g=0.0, hang=0)
     if mode in ("usb", "lsb"):                       # drop to 48 kHz first, then the sideband filter
         st["f2"] = Filt(firwin(97, 10e3, fs=IF), complex)
         st["f3"] = Filt(ssb_taps(mode, bw), complex)
@@ -184,13 +185,18 @@ def demod(iq, mode, st, sql, psd):
         x = st["f2"](x)
     was_open = st["open"]
     st["level"] = sig_level(psd, mode, st["bw"])
-    st["open"] = op = sql <= 0 or st["level"] > (sql - 2 if was_open else sql)   # 2 dB hysteresis
+    live = sql <= 0 or st["level"] > (sql - 2 if was_open else sql)             # 2 dB hysteresis
+    if live:
+        st["hang"] = HANG
+    elif st["hang"] > 0:                             # hang time: stay open briefly so a weak, fluttering
+        st["hang"] -= 1                              # signal (or a pause in speech) isn't chopped up
+    st["open"] = op = live or st["hang"] > 0
     reopen = op and not was_open
     if ssb:
-        a = agc(x.real, st, op, reopen)              # one-sided spectrum -> real part is the audio
+        a = agc(x.real, st, live, reopen)              # one-sided spectrum -> real part is the audio
     elif mode == "am":
         a = np.abs(x)
-        a = agc(a / (a.mean() + 1e-9) - 1.0, st, op, reopen)
+        a = agc(a / (a.mean() + 1e-9) - 1.0, st, live, reopen)
     else:
         d = np.concatenate(([st["last"]], x))
         st["last"] = x[-1]
@@ -198,7 +204,7 @@ def demod(iq, mode, st, sql, psd):
         if mode == "wfm":
             a, st["de"] = lfilter(DEEMPH_B, DEEMPH_A, a * 0.5, zi=st["de"])
         else:
-            a = agc(a, st, op, reopen)
+            a = agc(a, st, live, reopen)
     out = (a if ssb else st["fa"](a)[::D2]).astype(np.float32)
     g = 1.0 if op else 0.0
     if st["g"] != g:                                 # fade over the block so squelch doesn't click
@@ -226,6 +232,29 @@ DIGITS = {
     "6": (" _ ", "|_ ", "|_|"), "7": (" _ ", "  |", "  |"), "8": (" _ ", "|_|", "|_|"),
     "9": (" _ ", "|_|", " _|"), ".": (" ", " ", "."), " ": ("   ", "   ", "   "),
 }
+
+
+class AudioBuf:
+    """Sample-accurate ring buffer between the demodulator and the sound card."""
+    def __init__(self, cap):
+        self.cap, self.buf, self.r, self.w, self.lock = cap, np.zeros(cap, np.float32), 0, 0, threading.Lock()
+
+    def fill(self):
+        return self.w - self.r
+
+    def write(self, x):
+        x = x[-self.cap:]
+        with self.lock:
+            self.r = max(self.r, self.w + len(x) - self.cap)          # drop the oldest audio if full
+            self.buf[np.arange(self.w, self.w + len(x)) % self.cap] = x
+            self.w += len(x)
+
+    def read(self, n):
+        with self.lock:
+            n = max(0, min(n, self.w - self.r))
+            x = self.buf[np.arange(self.r, self.r + n) % self.cap]
+            self.r += n
+            return x
 
 
 class Canvas:
@@ -333,8 +362,9 @@ def build_frame(s, hist, W, H):
     if s["err"]:
         cv.put(2, 6, ("ERR: " + s["err"])[:left_w - 4], BAD)
     else:
-        notes = ("HF direct sampling ON   " if s["direct"] else "") + \
-                ("driver lacks: " + ", ".join(sorted(set(FAKED))) if FAKED else "")
+        notes = ("HF direct ON   " if s["direct"] else "") + \
+                f"audio buffer {s['fill_ms']:.0f} ms  gaps {s['gaps']}  drops {s['drops']}" + \
+                ("   driver lacks: " + ", ".join(sorted(set(FAKED))) if FAKED else "")
         cv.put(2, 6, notes[:left_w - 4], DIM)
 
     # ---- signal panel ----------------------------------------------------------------------
@@ -436,10 +466,11 @@ def main(freq, mode, direct):
     mcfg = {m: dict(step=DEF_STEP[m], sql=DEF_SQL[m], bw=DEF_BW[m]) for m in MODES}
     s = dict(freq=freq, mode=mode, vol=1.0, run=True, err="", open=True, level=0.0, vu=0.0,
              direct=False, want_direct=bool(direct), spec_on=False, psd=None, tick=0,
+             fill_ms=0.0, gaps=0, drops=0,
              step=mcfg[mode]["step"], sql=mcfg[mode]["sql"], bw=mcfg[mode]["bw"])
     s["cfg"] = (mode, make_state(mode, s["bw"]))     # (mode, state) is swapped as one unit
     hist = collections.deque(maxlen=1200)             # signal level, 10 per second
-    iq_q, q = queue.Queue(maxsize=8), queue.Queue(maxsize=8)
+    iq_q, ab = queue.Queue(maxsize=8), AudioBuf(AF)    # ab holds 1 second of audio
 
     def set_freq(f):
         s["freq"] = max(1e3, f)                       # the reader thread applies it between reads
@@ -482,7 +513,7 @@ def main(freq, mode, direct):
                 if s["err"]:
                     s["err"] = ""
                 try: iq_q.put_nowait(iq)
-                except queue.Full: pass               # processing fell behind: drop a block
+                except queue.Full: s["drops"] += 1    # processing fell behind: drop a block
             except Exception as e:
                 s["err"] = f"{type(e).__name__}: {e}"[:70]
                 if stage == "direct":
@@ -511,22 +542,42 @@ def main(freq, mode, direct):
                 s["vu"] = float(np.sqrt(np.mean(audio * audio)))
                 hist.append(st["level"])
                 s["tick"] += 1
-                q.put(audio, timeout=0.5)
-            except queue.Full: pass
+                ab.write(audio)                       # never blocks; the oldest audio goes if it is full
             except Exception as e:
                 s["err"] = f"{type(e).__name__}: {e}"[:70]
 
-    primed = [False]
+    play = dict(on=False, avg=0.0, acc=0.0)
+    TARGET = PRIME = int(AF * 0.25)                   # keep about 250 ms of audio buffered
+
     def cb(out, frames, t, status):
-        if not primed[0]:                             # wait for a small cushion before playing
-            if q.qsize() < 2:
+        fill = ab.fill()
+        play["avg"] = 0.98 * play["avg"] + 0.02 * fill if play["on"] else float(fill)
+        s["fill_ms"] = fill * 1000.0 / AF
+        if not play["on"]:                            # (re)build a cushion before playing
+            if fill < PRIME:
                 out[:] = 0
                 return
-            primed[0] = True
-        try: out[:, 0] = np.tanh(q.get_nowait() * s["vol"])
-        except queue.Empty:
-            out[:] = 0
-            primed[0] = False                         # underrun: rebuild the cushion
+            play["on"], play["avg"] = True, float(fill)
+        # The dongle and the sound card never run at exactly the same speed. Nudge the playback rate
+        # by a tiny amount (at most 0.5 %) to keep the buffer near its target, instead of running dry.
+        r = 1.0 + max(-0.005, min(0.005, (play["avg"] - TARGET) / TARGET * 0.01))
+        need = frames * r + play["acc"]
+        n_in = int(need)
+        play["acc"] = need - n_in
+        x = ab.read(n_in)
+        if len(x) < n_in:                             # ran dry anyway: fade out, then rebuild the cushion
+            s["gaps"] += 1
+            play["on"] = False
+            y = np.zeros(frames, np.float32)
+            y[:len(x)] = x
+            k = min(len(x), 64)
+            if k:
+                y[len(x) - k:len(x)] *= np.linspace(1.0, 0.0, k, dtype=np.float32)
+        elif n_in == frames:
+            y = x
+        else:
+            y = np.interp(np.arange(frames) * (n_in / frames), np.arange(n_in), x).astype(np.float32)
+        out[:, 0] = np.tanh(y * s["vol"])
 
     rx_t = threading.Thread(target=rx, daemon=True)
     proc_t = threading.Thread(target=proc, daemon=True)
@@ -535,7 +586,7 @@ def main(freq, mode, direct):
     os.system("")                                     # turns on ANSI escape codes in the Windows console
     sys.stdout.write(ESC + "?1049h" + ESC + "?25l" + ESC + "2J")     # alternate screen, hide cursor
     try:
-        with sd.OutputStream(samplerate=AF, channels=1, blocksize=N // (D1 * D2),
+        with sd.OutputStream(samplerate=AF, channels=1, blocksize=1024,
                              dtype="float32", latency="high", callback=cb):
             last, last_t = None, 0.0
             while True:

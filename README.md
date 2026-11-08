@@ -44,7 +44,7 @@ The window needs to be at least 80 columns by 20 rows. A bigger window gives big
 
 ## The screen
 
-- **radio:** the frequency, mode, step, bandwidth, volume and squelch. Errors show here in red.
+- **radio:** the frequency, mode, step, bandwidth, volume and squelch. The bottom line shows the audio buffer (`audio buffer 250 ms  gaps 0  drops 0`, see Troubleshooting). Errors show here in red.
 - **signal:** a level gauge (the `┃` marks your squelch setting), a short history sparkline, and the audio level.
 - **signal history:** a chart of the last 60 seconds of signal strength. The dashed line is the squelch threshold.
 - **spectrum** (press `s`): the whole 960 kHz your dongle is hearing. The yellow `━` under the chart shows the part you are listening to (your bandwidth), and the centre mark is the tuned frequency.
@@ -88,6 +88,7 @@ The radio panel shows `sql 6 dB` and the signal panel shows how far the signal i
 - Audio plays only while the signal is above the squelch setting.
 - Squelch defaults to 6 dB for NFM and off for every other mode. Press `.` if static gets through, and `,` if it cuts off weak signals. `0` means off.
 - When the squelch opens, the automatic volume boost re-measures the signal straight away, so voices come up loud.
+- The squelch has a half-second hang time: it stays open briefly after the signal dips, so a weak or fluttering signal (or a pause in speech) isn't chopped into pieces. You'll hear a short bit of static at the end of each transmission. That is normal.
 
 ## Tips
 
@@ -109,7 +110,7 @@ The radio panel shows `sql 6 dB` and the signal panel shows how far the signal i
 | Odd boxes instead of charts | Use Windows Terminal. Old console windows can't show the chart characters. |
 | Audio is quiet | Press Up to raise the volume (to 4.0). Make sure squelch isn't too high. |
 | Lots of static | Raise the squelch with `.`, or narrow the bandwidth with `-`. |
-| Audio cuts out | Close other programs that use the dongle or lots of CPU. If it keeps happening, note how often and whether squelch is on. |
+| Audio cuts out | Look at the `audio buffer ... gaps ... drops ...` line in the radio panel. **gaps** counts times the audio ran dry (USB or system hiccups, or the dongle reconnecting). **drops** counts blocks the processor couldn't keep up with. If both stay at 0 while you hear cuts, it is the squelch: lower it with `,`. If gaps keep climbing, close other programs, try a different USB port (avoid hubs), and tell me the numbers. |
 | Driver DLL won't load (WARNING at the end of the installer) | Install the latest *Microsoft Visual C++ Redistributable x64*, then run `install.bat` again. |
 
 ## Manual install (if you don't want to use install.bat)
@@ -133,6 +134,11 @@ Then copy `rtlsdr.dll` (from the `x64` folder of the RTL-SDR Blog `Release.zip`)
 | `README.md` | This file |
 
 ## Update log
+
+**v0.8**
+- Fixed audio cutting out. Audio now goes through a sample-level buffer (about 250 ms) instead of whole blocks. The dongle and the sound card never run at exactly the same speed, and the old code answered the difference with silence and then waited for a long refill. Now playback speed is adjusted by a tiny amount (at most 0.5 %, not audible) to keep the buffer level, and short USB or system stalls (up to about 0.2 s) are absorbed without a gap.
+- Squelch hang time (0.5 s) so weak or fluttering signals no longer chop in and out. The auto-boost stays frozen during the hang so the tail isn't amplified.
+- The radio panel shows the audio buffer level and counts of gaps and dropped blocks, to make any remaining problems easy to describe.
 
 **v0.7**
 - New full-screen terminal interface: panels, big frequency readout, signal gauge, signal history chart, and an optional spectrum view (`s`) that also shows your bandwidth.

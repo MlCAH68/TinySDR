@@ -1,0 +1,16 @@
+TO UPDATE REPO
+
+
+cd /d C:\Users\micah\Desktop\TinySDR
+
+git add .
+
+git commit -m "Describe your changes here"
+
+git push
+
+
+
+TO DO FOR V0.8
+
+Add Linux support
